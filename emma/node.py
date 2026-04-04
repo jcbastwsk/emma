@@ -105,17 +105,32 @@ class PipelineNode:
         """Process a pipeline message through this shard."""
         # Decode hidden states
         hidden = bytes_to_tensor(msg["hidden"])
-        cache = bytes_to_cache(msg.get("cache", [None] * self.assignment.n_layers))
-        mask = bytes_to_tensor(msg["mask"]) if msg.get("mask") else None
+        raw_cache = msg.get("cache", [])
+        if not raw_cache:
+            cache = [None] * self.assignment.n_layers
+        else:
+            cache = bytes_to_cache(raw_cache)
+            # Pad if cache doesn't have enough entries
+            while len(cache) < self.assignment.n_layers:
+                cache.append(None)
+        # Each node creates its own causal mask based on sequence length
+        seq_len = hidden.shape[1]
+        # Upper triangular = future positions masked out
+        mask = mx.where(
+            mx.triu(mx.ones((seq_len, seq_len)), k=1).astype(mx.bool_),
+            mx.array(-1e9),
+            mx.array(0.0),
+        )[None, None, :, :]  # [1, 1, seq, seq]
 
         # Forward through our layers
         output, new_cache = self.shard(hidden, mask=mask, cache=cache)
         mx.eval(output)
 
+        # Don't pass KV cache between nodes — each node keeps its own
         return {
             "hidden": tensor_to_bytes(output),
-            "cache": cache_to_bytes(new_cache),
-            "mask": msg.get("mask"),
+            "cache": [],
+            "mask": None,
             "seq_len": msg.get("seq_len"),
             "request_id": msg.get("request_id"),
         }
@@ -136,16 +151,23 @@ class PipelineNode:
 
     async def handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """Handle an incoming pipeline message."""
+        import sys, traceback
+        a = self.assignment
         try:
+            print(f"[emma] {a.node.name}: connection received, reading...", flush=True)
             msg = await recv_msg(reader)
+            print(f"[emma] {a.node.name}: got {len(msg.get('hidden',{}).get('data',b''))} bytes, processing...", flush=True)
             t0 = time.perf_counter()
             result = await self.process(msg)
             dt = time.perf_counter() - t0
-            a = self.assignment
-            print(f"[emma] {a.node.name} layers {a.layer_start}-{a.layer_end-1}: {dt*1000:.1f}ms")
+            print(f"[emma] {a.node.name} layers {a.layer_start}-{a.layer_end-1}: {dt*1000:.1f}ms", flush=True)
+            print(f"[emma] {a.node.name}: forwarding to next...", flush=True)
             await self.forward_to_next(result)
+            print(f"[emma] {a.node.name}: done", flush=True)
         except Exception as e:
-            print(f"[emma] Error on {self.assignment.node.name}: {e}")
+            print(f"[emma] ERROR on {a.node.name}: {e}", file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
         finally:
             writer.close()
 

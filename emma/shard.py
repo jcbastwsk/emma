@@ -66,14 +66,14 @@ def plan_shards(nodes: list[NodeSpec], total_layers: int) -> list[ShardAssignmen
     return assignments
 
 
-# Default cluster topology
+# Default cluster topology (hardcoded IPs for reliable routing)
 DEFAULT_NODES = [
-    NodeSpec("node-0", "node-0.local", 24),
-    NodeSpec("node-1", "node-1.local", 16),
-    NodeSpec("node-2", "node-2.local", 16),
-    NodeSpec("node-3", "node-3.local", 8),
-    NodeSpec("node-4", "node-4.local", 8),
-    NodeSpec("node-5", "node-5.local", 8),
+    NodeSpec("node-0", "192.168.254.75", 24),
+    NodeSpec("node-1", "192.168.254.94", 16),
+    NodeSpec("node-2", "192.168.254.79", 16),
+    NodeSpec("node-3", "192.168.254.171", 8),
+    NodeSpec("node-4", "192.168.254.78", 8),
+    NodeSpec("node-5", "192.168.254.81", 8),
 ]
 
 # Llama 3.3 70B 4-bit

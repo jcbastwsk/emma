@@ -80,10 +80,8 @@ def head(api_port, pipe_port):
 
     async def run():
         await driver.start_return_listener()
+        await run_api(driver, api_port)
         click.echo(f"[emma] Pipeline ready. API on :{api_port}")
-        # Run API in thread
-        api_thread = Thread(target=run_api, args=(driver, api_port), daemon=True)
-        api_thread.start()
         # Keep running
         await asyncio.Event().wait()
 
@@ -138,7 +136,13 @@ def worker(node, port):
         tensors, my_assignment.layer_start, my_assignment.layer_end,
         my_assignment.has_embed, my_assignment.has_head
     )
-    click.echo(f"[emma] Loaded {len(tensors)} tensors")
+    click.echo(f"[emma] Loaded {len(tensors)} tensors", err=True)
+    import sys; sys.stdout.flush(); sys.stderr.flush()
+
+    if next_host:
+        click.echo(f"[emma] Next: {next_host}:{next_port}")
+    else:
+        click.echo(f"[emma] Last node — returns to {head_host}:{head_port}")
 
     pipeline_node = PipelineNode(
         shard=shard,
@@ -149,6 +153,8 @@ def worker(node, port):
         head_port=head_port,
     )
 
+    click.echo(f"[emma] Starting TCP server on :{port}...")
+    import sys; sys.stdout.flush()
     asyncio.run(pipeline_node.serve())
 
 

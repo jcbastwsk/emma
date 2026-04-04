@@ -15,11 +15,10 @@ import asyncio
 import json
 import time
 import uuid
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from threading import Thread
 
 import mlx.core as mx
 from transformers import AutoTokenizer
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
 from emma.shard import MODEL_ID, ShardAssignment
 from emma.node import send_msg, recv_msg, tensor_to_bytes, bytes_to_tensor, cache_to_bytes, bytes_to_cache
@@ -38,6 +37,7 @@ class PipelineDriver:
         self.tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
         self._logits_queue: asyncio.Queue = asyncio.Queue()
         self._return_server = None
+        self._loop = None  # set when running
 
     async def start_return_listener(self):
         """Listen for logits returning from the last node."""
@@ -62,14 +62,18 @@ class PipelineDriver:
     async def generate_token(self, input_ids: mx.array, cache: list | None,
                               temperature: float = 0.7) -> tuple[int, list]:
         """Run one token through the full pipeline."""
+        import sys
         seq_len = input_ids.shape[1]
         offset = 0 if cache is None else (cache[0][0].shape[2] if cache and cache[0] else 0)
         mask = self._make_causal_mask(seq_len, offset)
+
+        print(f"[emma] generate_token: seq_len={seq_len}, offset={offset}", flush=True)
 
         # Run through our shard (embed + first layers)
         local_cache = cache[:self.assignment.n_layers] if cache else None
         output, new_local_cache = self.shard(input_ids, mask=mask, cache=local_cache)
         mx.eval(output)
+        print(f"[emma] Local forward done: {output.shape}", flush=True)
 
         # Send to next node in pipeline
         msg = {
@@ -80,13 +84,17 @@ class PipelineDriver:
             "request_id": str(uuid.uuid4()),
         }
 
+        print(f"[emma] Connecting to {self.next_host}:{self.next_port}...", flush=True)
         reader, writer = await asyncio.open_connection(self.next_host, self.next_port)
+        print(f"[emma] Connected. Sending {len(msg['hidden']['data'])} bytes...", flush=True)
         await send_msg(writer, msg)
         writer.close()
         await writer.wait_closed()
+        print(f"[emma] Sent. Waiting for logits on :{self.return_port}...", flush=True)
 
         # Wait for logits from last node
         result = await self._logits_queue.get()
+        print(f"[emma] Got logits back!", flush=True)
         logits = bytes_to_tensor(result["hidden"])
         remote_cache = bytes_to_cache(result.get("cache", []))
 
@@ -139,84 +147,69 @@ class PipelineDriver:
         print(f"[emma] Generated {len(generated)} tokens in {total:.1f}s ({len(generated)/total:.1f} tok/s)")
 
 
-def run_api(driver: PipelineDriver, port: int = 8080):
-    """Run the OpenAI-compatible HTTP API."""
+async def run_api(driver: PipelineDriver, port: int = 8080):
+    """Run the OpenAI-compatible HTTP API using aiohttp (same event loop)."""
+    from aiohttp import web
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == "/v1/models":
-                self._json_response(200, {
-                    "object": "list",
-                    "data": [{"id": "llama-3.3-70b", "object": "model", "owned_by": "emma"}],
-                })
-            elif self.path == "/health":
-                self._json_response(200, {"status": "ok"})
-            else:
-                self._json_response(404, {"error": "not found"})
+    async def handle_models(request):
+        return web.json_response({
+            "object": "list",
+            "data": [{"id": "llama-3.3-70b", "object": "model", "owned_by": "emma"}],
+        })
 
-        def do_POST(self):
-            if self.path == "/v1/chat/completions":
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                messages = body.get("messages", [])
-                prompt = messages[-1]["content"] if messages else ""
-                max_tokens = body.get("max_tokens", 256)
-                temperature = body.get("temperature", 0.7)
-                stream = body.get("stream", False)
+    async def handle_health(request):
+        return web.json_response({"status": "ok"})
 
-                if stream:
-                    self._stream(prompt, max_tokens, temperature)
-                else:
-                    self._sync(prompt, max_tokens, temperature, body.get("model", "llama-3.3-70b"))
-            else:
-                self._json_response(404, {"error": "not found"})
+    async def handle_completions(request):
+        try:
+            body = await request.json()
+            messages = body.get("messages", [])
+            prompt = messages[-1]["content"] if messages else ""
+            max_tokens = body.get("max_tokens", 256)
+            temperature = body.get("temperature", 0.7)
+            stream = body.get("stream", False)
 
-        def _sync(self, prompt, max_tokens, temperature, model):
-            loop = asyncio.new_event_loop()
-            tokens = []
-            async def collect():
-                async for tok, _ in driver.generate(prompt, max_tokens, temperature):
-                    tokens.append(tok)
-            loop.run_until_complete(collect())
+            if stream:
+                resp = web.StreamResponse()
+                resp.headers["Content-Type"] = "text/event-stream"
+                resp.headers["Cache-Control"] = "no-cache"
+                await resp.prepare(request)
 
-            self._json_response(200, {
-                "id": f"emma-{uuid.uuid4().hex[:8]}",
-                "object": "chat.completion",
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "".join(tokens)},
-                    "finish_reason": "stop",
-                }],
-            })
-
-        def _stream(self, prompt, max_tokens, temperature):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-
-            loop = asyncio.new_event_loop()
-            async def stream():
                 async for tok, _ in driver.generate(prompt, max_tokens, temperature):
                     chunk = {
                         "object": "chat.completion.chunk",
                         "choices": [{"delta": {"content": tok}, "index": 0}],
                     }
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            loop.run_until_complete(stream())
+                    await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                await resp.write(b"data: [DONE]\n\n")
+                return resp
+            else:
+                tokens = []
+                async for tok, _ in driver.generate(prompt, max_tokens, temperature):
+                    tokens.append(tok)
 
-        def _json_response(self, code, body):
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(body).encode())
+                return web.json_response({
+                    "id": f"emma-{uuid.uuid4().hex[:8]}",
+                    "object": "chat.completion",
+                    "model": body.get("model", "llama-3.3-70b"),
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "".join(tokens)},
+                        "finish_reason": "stop",
+                    }],
+                })
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return web.json_response({"error": str(e)}, status=500)
 
-        def log_message(self, *args):
-            pass
+    app = web.Application()
+    app.router.add_get("/v1/models", handle_models)
+    app.router.add_get("/health", handle_health)
+    app.router.add_post("/v1/chat/completions", handle_completions)
 
-    print(f"[emma] API server on :{port}")
-    server = HTTPServer(("0.0.0.0", port), Handler)
-    server.serve_forever()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"[emma] API server on :{port}", flush=True)

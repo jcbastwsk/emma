@@ -164,13 +164,21 @@ class LlamaShard(nn.Module):
         self.has_head = has_head
 
         if has_embed:
-            self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+            self.embed_tokens = nn.QuantizedEmbedding(
+                config.vocab_size, config.hidden_size,
+                group_size=config.quant_group_size, bits=config.quant_bits,
+            )
 
         self.layers = [TransformerBlock(config) for _ in range(layer_end - layer_start)]
 
         if has_head:
             self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-            # tied embeddings — set after loading weights
+            self.lm_head = nn.QuantizedLinear(
+                config.hidden_size, config.vocab_size,
+                bias=False,
+                group_size=config.quant_group_size,
+                bits=config.quant_bits,
+            )
 
     def __call__(self, x, mask=None, cache=None):
         if cache is None:
@@ -186,8 +194,7 @@ class LlamaShard(nn.Module):
 
         if self.has_head:
             x = self.norm(x)
-            # Tied embeddings: reuse embed_tokens weight as lm_head
-            x = x @ self.embed_tokens.weight.T
+            x = self.lm_head(x)
 
         return x, new_cache
 
@@ -211,7 +218,7 @@ def load_shard_from_tensors(tensors: dict[str, mx.array], layer_start: int,
         elif key.startswith("model.norm."):
             new_key = key.replace("model.norm.", "norm.")
         elif key.startswith("lm_head."):
-            continue  # tied embeddings, skip
+            new_key = key  # keep as-is
         else:
             continue
 

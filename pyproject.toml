@@ -13,6 +13,7 @@ dependencies = [
     "zeroconf>=0.146.0",
     "uvloop>=0.21.0",
     "click>=8.1.0",
+    "aiohttp>=3.11.0",
 ]
 
 [project.scripts]
