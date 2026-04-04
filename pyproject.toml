@@ -1,12 +1,14 @@
 [project]
 name = "emma"
 version = "0.1.0"
-description = "Distributed Gemma inference across Apple Silicon nodes"
+description = "Distributed Llama 3.3 70B inference across Apple Silicon nodes"
 requires-python = ">=3.12"
 dependencies = [
     "mlx>=0.25.0",
     "mlx-lm>=0.22.0",
     "huggingface-hub>=0.30.0",
+    "safetensors>=0.5.0",
+    "transformers>=4.48.0",
     "msgpack>=1.1.0",
     "zeroconf>=0.146.0",
     "uvloop>=0.21.0",

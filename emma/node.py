@@ -1,138 +1,160 @@
 """
-Node worker — loads assigned layers and processes activations.
+Node worker — loads assigned layers and serves the pipeline.
 
-Each node:
-1. Downloads only its shard of the model weights from HuggingFace
-2. Loads them into MLX
-3. Listens on TCP for incoming activations
-4. Runs forward pass through its layers
-5. Sends activations to the next node in the pipeline
+Protocol:
+  1. Length-prefixed msgpack messages over TCP
+  2. Messages carry: tensor data, shape, dtype, cache state, sequence metadata
+  3. Pipeline flows: node-0 → node-1 → ... → node-N → logits back to node-0
 """
 
 import asyncio
 import struct
-from pathlib import Path
+import time
 
 import msgpack
 import mlx.core as mx
-import mlx.nn as nn
 
 from emma.shard import ShardAssignment
 
 HEADER_FMT = "!I"  # 4-byte big-endian length prefix
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
+DTYPE_TO_STR = {mx.float16: "float16", mx.bfloat16: "bfloat16", mx.float32: "float32"}
+STR_TO_DTYPE = {v: k for k, v in DTYPE_TO_STR.items()}
 
-async def send_tensor(writer: asyncio.StreamWriter, tensor: mx.array):
-    """Send an MLX tensor over TCP with length prefix."""
-    # Evaluate lazy tensor, convert to bytes
-    mx.eval(tensor)
-    data = msgpack.packb({
-        "shape": list(tensor.shape),
-        "dtype": str(tensor.dtype),
-        "data": bytes(memoryview(tensor)),
-    })
+
+async def send_msg(writer: asyncio.StreamWriter, msg: dict):
+    """Send a msgpack message with length prefix."""
+    data = msgpack.packb(msg, use_bin_type=True)
     writer.write(struct.pack(HEADER_FMT, len(data)))
     writer.write(data)
     await writer.drain()
 
 
-async def recv_tensor(reader: asyncio.StreamReader) -> mx.array:
-    """Receive an MLX tensor from TCP."""
+async def recv_msg(reader: asyncio.StreamReader) -> dict:
+    """Receive a msgpack message with length prefix."""
     header = await reader.readexactly(HEADER_SIZE)
     length = struct.unpack(HEADER_FMT, header)[0]
     data = await reader.readexactly(length)
-    msg = msgpack.unpackb(data)
+    return msgpack.unpackb(data, raw=False)
 
-    dtype_map = {
-        "float16": mx.float16,
-        "bfloat16": mx.bfloat16,
-        "float32": mx.float32,
+
+def tensor_to_bytes(t: mx.array) -> dict:
+    """Serialize an MLX tensor to a dict for msgpack."""
+    mx.eval(t)
+    # Ensure contiguous and get raw bytes
+    t_contig = mx.array(t)  # force contiguous
+    return {
+        "shape": list(t.shape),
+        "dtype": DTYPE_TO_STR.get(t.dtype, "float32"),
+        "data": bytes(memoryview(t)),
     }
-    arr = mx.array(
-        memoryview(msg["data"]).cast("B"),
-        dtype=mx.uint8,
-    ).view(dtype_map[msg["dtype"]])
-    return arr.reshape(msg["shape"])
 
 
-class ShardWorker:
-    """Runs a shard of the model on this node."""
+def bytes_to_tensor(d: dict) -> mx.array:
+    """Deserialize a tensor from msgpack dict."""
+    dtype = STR_TO_DTYPE[d["dtype"]]
+    nbytes_per_elem = {mx.float16: 2, mx.bfloat16: 2, mx.float32: 4}[dtype]
+    arr = mx.array(memoryview(d["data"]).cast("B")).view(dtype)
+    return arr.reshape(d["shape"])
 
-    def __init__(self, assignment: ShardAssignment, model_path: Path):
+
+def cache_to_bytes(cache: list) -> list:
+    """Serialize KV cache for transmission."""
+    result = []
+    for entry in cache:
+        if entry is None:
+            result.append(None)
+        else:
+            k, v = entry
+            result.append({
+                "k": tensor_to_bytes(k),
+                "v": tensor_to_bytes(v),
+            })
+    return result
+
+
+def bytes_to_cache(data: list) -> list:
+    """Deserialize KV cache."""
+    result = []
+    for entry in data:
+        if entry is None:
+            result.append(None)
+        else:
+            result.append((
+                bytes_to_tensor(entry["k"]),
+                bytes_to_tensor(entry["v"]),
+            ))
+    return result
+
+
+class PipelineNode:
+    """A node in the inference pipeline."""
+
+    def __init__(self, shard, assignment: ShardAssignment,
+                 next_host: str | None = None, next_port: int | None = None,
+                 head_host: str | None = None, head_port: int | None = None):
+        self.shard = shard
         self.assignment = assignment
-        self.model_path = model_path
-        self.layers: list[nn.Module] = []
-        self.embed = None
-        self.head = None
-        self.norm = None
+        self.next_host = next_host
+        self.next_port = next_port
+        self.head_host = head_host
+        self.head_port = head_port
 
-    def load(self):
-        """Load only this node's layers from safetensors files."""
-        from mlx_lm.utils import load_model, get_model_path
+    async def process(self, msg: dict) -> dict:
+        """Process a pipeline message through this shard."""
+        # Decode hidden states
+        hidden = bytes_to_tensor(msg["hidden"])
+        cache = bytes_to_cache(msg.get("cache", [None] * self.assignment.n_layers))
+        mask = bytes_to_tensor(msg["mask"]) if msg.get("mask") else None
 
-        # Load full config but only materialize our layers
-        model_path = get_model_path(str(self.model_path))
-        model, tokenizer = load_model(model_path)
+        # Forward through our layers
+        output, new_cache = self.shard(hidden, mask=mask, cache=cache)
+        mx.eval(output)
 
-        # Extract our layers
-        all_layers = model.model.layers
-        self.layers = [all_layers[i] for i in range(
-            self.assignment.layer_start,
-            self.assignment.layer_end,
-        )]
+        return {
+            "hidden": tensor_to_bytes(output),
+            "cache": cache_to_bytes(new_cache),
+            "mask": msg.get("mask"),
+            "seq_len": msg.get("seq_len"),
+            "request_id": msg.get("request_id"),
+        }
 
-        if self.assignment.has_embed:
-            self.embed = model.model.embed_tokens
+    async def forward_to_next(self, msg: dict):
+        """Send processed activations to next node or back to head."""
+        if self.next_host:
+            reader, writer = await asyncio.open_connection(self.next_host, self.next_port)
+            await send_msg(writer, msg)
+            writer.close()
+            await writer.wait_closed()
+        elif self.head_host:
+            # Last node — send logits back to head
+            reader, writer = await asyncio.open_connection(self.head_host, self.head_port + 1)
+            await send_msg(writer, msg)
+            writer.close()
+            await writer.wait_closed()
 
-        if self.assignment.has_head:
-            self.head = model.lm_head
-            self.norm = model.model.norm
-
-        # Free layers we don't need
-        del model
-        mx.metal.clear_cache()
-
-    def forward(self, x: mx.array) -> mx.array:
-        """Run forward pass through our layers."""
-        if self.assignment.has_embed:
-            x = self.embed(x)
-
-        for layer in self.layers:
-            x = layer(x)
-
-        if self.assignment.has_head:
-            x = self.norm(x)
-            x = self.head(x)
-
-        return x
-
-    async def serve(self, next_host: str | None = None, next_port: int | None = None):
-        """Listen for activations, process, forward to next node."""
-        a = self.assignment
-
-        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-            while True:
-                try:
-                    x = await recv_tensor(reader)
-                    y = self.forward(x)
-
-                    if next_host:
-                        # Forward to next node
-                        nr, nw = await asyncio.open_connection(next_host, next_port)
-                        await send_tensor(nw, y)
-                        nw.close()
-                        await nw.wait_closed()
-                    else:
-                        # We're the last node — send logits back to requester
-                        await send_tensor(writer, y)
-                except asyncio.IncompleteReadError:
-                    break
-
+    async def handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        """Handle an incoming pipeline message."""
+        try:
+            msg = await recv_msg(reader)
+            t0 = time.perf_counter()
+            result = await self.process(msg)
+            dt = time.perf_counter() - t0
+            a = self.assignment
+            print(f"[emma] {a.node.name} layers {a.layer_start}-{a.layer_end-1}: {dt*1000:.1f}ms")
+            await self.forward_to_next(result)
+        except Exception as e:
+            print(f"[emma] Error on {self.assignment.node.name}: {e}")
+        finally:
             writer.close()
 
-        server = await asyncio.start_server(handle, "0.0.0.0", a.node.port)
-        print(f"[emma] {a.node.name} serving layers {a.layer_start}-{a.layer_end - 1} on :{a.node.port}")
-
+    async def serve(self):
+        """Start listening for pipeline messages."""
+        a = self.assignment
+        server = await asyncio.start_server(
+            self.handle_connection, "0.0.0.0", a.node.port
+        )
+        print(f"[emma] {a.node.name} serving layers {a.layer_start}-{a.layer_end-1} on :{a.node.port}")
         async with server:
             await server.serve_forever()

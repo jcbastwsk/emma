@@ -1,21 +1,21 @@
 """
 Layer-based model sharding for heterogeneous Apple Silicon nodes.
 
-Gemma 4 31B has ~58 transformer layers. We split them across nodes
+Llama 3.3 70B has 80 transformer layers. We split them across nodes
 proportional to available memory:
 
-    node-0: 24GB → layers 0-17   (18 layers, ~30%)
-    node-1: 16GB → layers 18-29  (12 layers, ~20%)
-    node-2: 16GB → layers 30-41  (12 layers, ~20%)
-    node-3:  8GB → layers 42-47  (6 layers,  ~10%)
-    node-4:  8GB → layers 48-53  (6 layers,  ~10%)
-    node-5:  8GB → layers 54-57  (4 layers + lm_head, ~10%)
+    node-0: 24GB → 24 layers (30%)
+    node-1: 16GB → 16 layers (20%)
+    node-2: 16GB → 16 layers (20%)
+    node-3:  8GB →  8 layers (10%)
+    node-4:  8GB →  8 layers (10%)
+    node-5:  8GB →  8 layers (10%)
 
-Each node loads only its assigned layers into MLX.
-Activations are passed between nodes over TCP using msgpack.
+Each node loads only its assigned layers + weights into MLX.
+Activations pass between nodes over TCP using msgpack.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -33,6 +33,11 @@ class ShardAssignment:
     layer_end: int  # exclusive
     has_embed: bool = False
     has_head: bool = False
+    weight_files: list[str] = field(default_factory=list)
+
+    @property
+    def n_layers(self) -> int:
+        return self.layer_end - self.layer_start
 
 
 def plan_shards(nodes: list[NodeSpec], total_layers: int) -> list[ShardAssignment]:
@@ -45,7 +50,6 @@ def plan_shards(nodes: list[NodeSpec], total_layers: int) -> list[ShardAssignmen
         share = node.memory_gb / total_mem
         n_layers = max(1, round(total_layers * share))
 
-        # Last node gets whatever remains
         if i == len(nodes) - 1:
             n_layers = total_layers - cursor
 
@@ -71,3 +75,7 @@ DEFAULT_NODES = [
     NodeSpec("node-4", "node-4.local", 8),
     NodeSpec("node-5", "node-5.local", 8),
 ]
+
+# Llama 3.3 70B 4-bit
+MODEL_ID = "mlx-community/Llama-3.3-70B-Instruct-4bit"
+TOTAL_LAYERS = 80

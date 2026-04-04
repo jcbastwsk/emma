@@ -1,101 +1,178 @@
 """
-emma CLI — run distributed Gemma inference.
+emma CLI — distributed Llama 3.3 70B inference across Apple Silicon.
 
 Usage:
-    emma serve                    # auto-discover nodes, start pipeline
-    emma serve --head             # run as head node (API + first shard)
-    emma serve --worker           # run as worker node (shard only)
-    emma plan                     # show shard plan without starting
-    emma download                 # download model weights for this node's shard
+    emma plan                     # show shard plan
+    emma head                     # run head node (API + shard + pipeline driver)
+    emma worker --node node-1     # run worker node
+    emma download                 # pre-download model weights
+    emma download --shard node-1  # download only weights for a specific shard
 """
 
 import asyncio
+import socket
 import click
 
-from emma.shard import DEFAULT_NODES, plan_shards, NodeSpec
-
-MODEL_ID = "google/gemma-3-27b-it"  # MLX-compatible Gemma
-TOTAL_LAYERS = 58  # Gemma 4 31B transformer layers
+from emma.shard import DEFAULT_NODES, TOTAL_LAYERS, MODEL_ID, plan_shards
 
 
 @click.group()
 def main():
-    """emma — distributed Gemma inference across Apple Silicon."""
+    """emma — distributed Llama 70B inference across Apple Silicon."""
     pass
 
 
 @main.command()
 def plan():
-    """Show the shard plan for the current cluster."""
+    """Show the shard plan for the cluster."""
     assignments = plan_shards(DEFAULT_NODES, TOTAL_LAYERS)
+    click.echo(f"\n  Model: {MODEL_ID}")
+    click.echo(f"  Layers: {TOTAL_LAYERS}\n")
     total = 0
     for a in assignments:
-        n = a.layer_end - a.layer_start
+        n = a.n_layers
         total += n
         flags = []
         if a.has_embed:
             flags.append("embed")
         if a.has_head:
             flags.append("head+norm")
-        flag_str = f" [{', '.join(flags)}]" if flags else ""
+        flag_str = f"  [{', '.join(flags)}]" if flags else ""
         click.echo(
-            f"  {a.node.name} ({a.node.memory_gb}GB) → "
-            f"layers {a.layer_start:2d}-{a.layer_end - 1:2d} "
-            f"({n} layers){flag_str}"
+            f"  {a.node.name:8s} ({a.node.memory_gb:2d}GB)  "
+            f"layers {a.layer_start:2d}-{a.layer_end - 1:2d}  "
+            f"({n:2d} layers){flag_str}"
         )
     click.echo(f"\n  Total: {total} layers across {len(assignments)} nodes")
 
 
 @main.command()
-@click.option("--head", is_flag=True, help="Run as head node (API + shard)")
-@click.option("--worker", is_flag=True, help="Run as worker node (shard only)")
-@click.option("--port", default=5577, help="Shard listen port")
-@click.option("--api-port", default=8080, help="API port (head only)")
-@click.option("--nodes", default=6, help="Expected number of nodes")
-@click.option("--model", default=MODEL_ID, help="HuggingFace model ID")
-def serve(head, worker, port, api_port, nodes, model):
-    """Start the inference pipeline."""
-    from emma.discover import EmmaDiscovery
+@click.option("--api-port", default=8080, help="API port")
+@click.option("--pipe-port", default=5577, help="Pipeline listen port")
+def head(api_port, pipe_port):
+    """Run as head node — API server + first shard + pipeline driver."""
+    from emma.weights import load_shard_tensors
+    from emma.model import load_shard_from_tensors
+    from emma.head import PipelineDriver, run_api
+    from threading import Thread
+
+    assignments = plan_shards(DEFAULT_NODES, TOTAL_LAYERS)
+    my_assignment = assignments[0]
+    next_assignment = assignments[1]
+
+    click.echo(f"[emma] Head node: layers {my_assignment.layer_start}-{my_assignment.layer_end - 1}")
+    click.echo(f"[emma] Loading weights...")
+
+    tensors = load_shard_tensors(my_assignment)
+    shard = load_shard_from_tensors(
+        tensors, my_assignment.layer_start, my_assignment.layer_end,
+        my_assignment.has_embed, my_assignment.has_head
+    )
+    click.echo(f"[emma] Loaded {len(tensors)} tensors")
+
+    driver = PipelineDriver(
+        shard=shard,
+        assignment=my_assignment,
+        next_host=next_assignment.node.host,
+        next_port=next_assignment.node.port,
+        return_port=pipe_port + 1,
+    )
 
     async def run():
-        discovery = EmmaDiscovery()
-
-        if head or (not head and not worker):
-            click.echo(f"[emma] Waiting for {nodes} nodes...")
-            discovered = await discovery.wait_for_nodes(nodes)
-            click.echo(f"[emma] Found {len(discovered)} nodes:")
-            for n in discovered:
-                click.echo(f"  {n.name} ({n.memory_gb}GB) @ {n.host}")
-
-            assignments = plan_shards(discovered, TOTAL_LAYERS)
-            click.echo("\n[emma] Shard plan:")
-            for a in assignments:
-                n = a.layer_end - a.layer_start
-                click.echo(f"  {a.node.name} → layers {a.layer_start}-{a.layer_end - 1} ({n})")
-
-            # TODO: signal each worker its assignment, start pipeline, run API
-            click.echo(f"\n[emma] API would start on :{api_port}")
-        else:
-            click.echo(f"[emma] Worker mode — registering on network")
-            import socket
-            hostname = socket.gethostname()
-            # TODO: detect memory automatically
-            me = NodeSpec(hostname, "0.0.0.0", 16, port)
-            discovery.register(me)
-            click.echo(f"[emma] Registered as {hostname}, waiting for assignments...")
-            # Block until killed
-            await asyncio.Event().wait()
+        await driver.start_return_listener()
+        click.echo(f"[emma] Pipeline ready. API on :{api_port}")
+        # Run API in thread
+        api_thread = Thread(target=run_api, args=(driver, api_port), daemon=True)
+        api_thread.start()
+        # Keep running
+        await asyncio.Event().wait()
 
     asyncio.run(run())
 
 
 @main.command()
-def download():
-    """Download model weights (full model, shard extraction is local)."""
-    from huggingface_hub import snapshot_download
-    click.echo(f"[emma] Downloading {MODEL_ID}...")
-    path = snapshot_download(MODEL_ID)
-    click.echo(f"[emma] Model cached at {path}")
+@click.option("--node", required=True, help="This node's name (e.g. node-1)")
+@click.option("--port", default=5577, help="Pipeline listen port")
+def worker(node, port):
+    """Run as worker node — load shard and serve pipeline."""
+    from emma.weights import load_shard_tensors
+    from emma.model import load_shard_from_tensors
+    from emma.node import PipelineNode
+
+    assignments = plan_shards(DEFAULT_NODES, TOTAL_LAYERS)
+
+    # Find our assignment
+    my_idx = None
+    for i, a in enumerate(assignments):
+        if a.node.name == node:
+            my_idx = i
+            break
+
+    if my_idx is None:
+        click.echo(f"[emma] Error: node '{node}' not found in cluster")
+        return
+
+    my_assignment = assignments[my_idx]
+    my_assignment.node.port = port
+
+    # Determine next node
+    next_host = None
+    next_port = None
+    head_host = None
+    head_port = None
+
+    if my_idx < len(assignments) - 1:
+        nxt = assignments[my_idx + 1]
+        next_host = nxt.node.host
+        next_port = nxt.node.port
+    else:
+        # Last node — return to head
+        head_host = assignments[0].node.host
+        head_port = assignments[0].node.port
+
+    click.echo(f"[emma] Worker {node}: layers {my_assignment.layer_start}-{my_assignment.layer_end - 1}")
+    click.echo(f"[emma] Loading weights...")
+
+    tensors = load_shard_tensors(my_assignment)
+    shard = load_shard_from_tensors(
+        tensors, my_assignment.layer_start, my_assignment.layer_end,
+        my_assignment.has_embed, my_assignment.has_head
+    )
+    click.echo(f"[emma] Loaded {len(tensors)} tensors")
+
+    pipeline_node = PipelineNode(
+        shard=shard,
+        assignment=my_assignment,
+        next_host=next_host,
+        next_port=next_port,
+        head_host=head_host,
+        head_port=head_port,
+    )
+
+    asyncio.run(pipeline_node.serve())
+
+
+@main.command()
+@click.option("--shard", default=None, help="Download only weights for this node")
+def download(shard):
+    """Pre-download model weights from HuggingFace."""
+    if shard:
+        from emma.weights import download_shard_weights
+        assignments = plan_shards(DEFAULT_NODES, TOTAL_LAYERS)
+        for a in assignments:
+            if a.node.name == shard:
+                click.echo(f"[emma] Downloading weights for {shard} (layers {a.layer_start}-{a.layer_end - 1})...")
+                paths = download_shard_weights(a)
+                for p in paths:
+                    click.echo(f"  {p.name}")
+                click.echo(f"[emma] Done — {len(paths)} files")
+                return
+        click.echo(f"[emma] Error: node '{shard}' not found")
+    else:
+        from huggingface_hub import snapshot_download
+        click.echo(f"[emma] Downloading full model: {MODEL_ID}")
+        path = snapshot_download(MODEL_ID)
+        click.echo(f"[emma] Cached at {path}")
 
 
 if __name__ == "__main__":
