@@ -1,0 +1,21 @@
+[project]
+name = "emma"
+version = "0.1.0"
+description = "Distributed Gemma inference across Apple Silicon nodes"
+requires-python = ">=3.12"
+dependencies = [
+    "mlx>=0.25.0",
+    "mlx-lm>=0.22.0",
+    "huggingface-hub>=0.30.0",
+    "msgpack>=1.1.0",
+    "zeroconf>=0.146.0",
+    "uvloop>=0.21.0",
+    "click>=8.1.0",
+]
+
+[project.scripts]
+emma = "emma.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
