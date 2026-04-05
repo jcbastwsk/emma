@@ -66,6 +66,6 @@ DEFAULT_NODES = [
     NodeSpec("node-5", "192.168.254.81", 8),
 ]
 
-# Gemma 4 31B 4-bit
-MODEL_ID = "mlx-community/gemma-4-31b-it-4bit"
+# Gemma 4 31B JANG_4M CRACK (abliterated, mixed 5.1-bit quant)
+MODEL_ID = "dealignai/Gemma-4-31B-JANG_4M-CRACK"
 TOTAL_LAYERS = 60

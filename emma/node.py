@@ -73,16 +73,8 @@ class PipelineNode:
         """Process a pipeline message through this shard."""
         hidden = bytes_to_tensor(msg["hidden"])
 
-        # Create causal mask for this sequence
-        seq_len = hidden.shape[1]
-        mask = mx.where(
-            mx.triu(mx.ones((seq_len, seq_len)), k=1).astype(mx.bool_),
-            mx.array(-1e9),
-            mx.array(0.0),
-        )[None, None, :, :]
-
-        # Forward through our layers
-        output = self.shard.forward(hidden, mask=mask)
+        # Forward through our layers — mask handled internally by shard
+        output = self.shard.forward(hidden)
         mx.eval(output)
 
         return {

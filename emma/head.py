@@ -36,22 +36,14 @@ class PipelineDriver:
         server = await asyncio.start_server(handle, "0.0.0.0", self.return_port)
         asyncio.ensure_future(server.serve_forever())
 
-    def _make_causal_mask(self, seq_len: int) -> mx.array:
-        return mx.where(
-            mx.triu(mx.ones((seq_len, seq_len)), k=1).astype(mx.bool_),
-            mx.array(-1e9),
-            mx.array(0.0),
-        )[None, None, :, :]
-
     async def generate_token(self, input_ids: mx.array, temperature: float = 0.7) -> int:
         """Run one forward pass through the full pipeline. Returns token id."""
         seq_len = input_ids.shape[1]
-        mask = self._make_causal_mask(seq_len)
 
         print(f"[emma] generate_token: seq_len={seq_len}", flush=True)
 
-        # Forward through our shard (embed + first layers)
-        output = self.shard.forward(input_ids, mask=mask)
+        # Forward through our shard (embed + first layers) — mask handled internally
+        output = self.shard.forward(input_ids)
         mx.eval(output)
         print(f"[emma] Local forward done: {output.shape}", flush=True)
 
@@ -86,8 +78,24 @@ class PipelineDriver:
 
     async def generate(self, prompt: str, max_tokens: int = 256, temperature: float = 0.7):
         """Generate tokens, yielding each one."""
-        tokens = self.tokenizer.encode(prompt)
+        # Apply Gemma chat template
+        messages = [{"role": "user", "content": prompt}]
+        text = self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        tokens = self.tokenizer.encode(text)
         input_ids = mx.array([tokens])
+
+        # EOS tokens for Gemma 4
+        eos_ids = set()
+        if isinstance(self.tokenizer.eos_token_id, list):
+            eos_ids.update(self.tokenizer.eos_token_id)
+        elif self.tokenizer.eos_token_id is not None:
+            eos_ids.add(self.tokenizer.eos_token_id)
+        # Also stop on turn markers
+        for tok_str in ["<turn|>", "<channel|>"]:
+            ids = self.tokenizer.encode(tok_str, add_special_tokens=False)
+            eos_ids.update(ids)
 
         generated = []
         t0 = time.perf_counter()
@@ -95,7 +103,7 @@ class PipelineDriver:
         for i in range(max_tokens):
             token_id = await self.generate_token(input_ids, temperature)
 
-            if token_id in (self.tokenizer.eos_token_id, 1, 106, 50):
+            if token_id in eos_ids:
                 break
 
             generated.append(token_id)

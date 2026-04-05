@@ -43,9 +43,18 @@ class GemmaShard:
         )]
 
         self.embed = text_model.embed_tokens if self.assignment.has_embed else None
+        self.embed_scale = text_model.embed_scale  # critical: Gemma 4 scales embeddings
+        self.window_size = text_model.window_size  # sliding window attention size
         self.norm = text_model.norm if self.assignment.has_head else None
-        self.lm_head = model.language_model.lm_head if self.assignment.has_head else None
+        # Gemma uses tied embeddings — embed_tokens IS the lm_head
+        self.lm_head = text_model.embed_tokens if self.assignment.has_head else None
         self.layers = our_layers
+
+        # Store layer types for per-layer mask selection
+        self.layer_types = [all_layers[i].layer_type for i in range(
+            self.assignment.layer_start,
+            self.assignment.layer_end,
+        )]
 
         # Store config for mask generation
         self.config = text_model
@@ -66,18 +75,47 @@ class GemmaShard:
         n = self.assignment.n_layers
         print(f"[emma] Kept {n} layers ({self.assignment.layer_start}-{self.assignment.layer_end - 1})", flush=True)
 
+    def _make_sliding_mask(self, seq_len: int) -> mx.array:
+        """Create a sliding window causal mask."""
+        mask = mx.triu(mx.ones((seq_len, seq_len)), k=1)
+        # Zero out positions beyond window_size
+        window_mask = mx.triu(mx.ones((seq_len, seq_len)), k=-self.window_size + 1)
+        mask = mx.where(
+            (mask + (1 - window_mask)).astype(mx.bool_),
+            mx.array(-1e9, dtype=mx.bfloat16),
+            mx.array(0.0, dtype=mx.bfloat16),
+        )
+        return mask[None, None, :, :]
+
     def forward(self, x: mx.array, mask=None, cache=None) -> mx.array:
         """Forward pass through our layers."""
         if self.assignment.has_embed and x.dtype in (mx.int32, mx.uint32):
             x = self.embed(x)
+            x = x * self.embed_scale  # Gemma 4 requires embedding scaling
 
-        for layer in self.layers:
+        seq_len = x.shape[1]
+
+        # Build per-layer-type masks: full causal vs sliding window
+        if mask is not None:
+            full_mask = mask
+        else:
+            full_mask = mx.where(
+                mx.triu(mx.ones((seq_len, seq_len)), k=1).astype(mx.bool_),
+                mx.array(-1e9, dtype=mx.bfloat16),
+                mx.array(0.0, dtype=mx.bfloat16),
+            )[None, None, :, :]
+
+        sliding_mask = self._make_sliding_mask(seq_len) if seq_len > self.window_size else full_mask
+
+        for i, layer in enumerate(self.layers):
             # Gemma4 DecoderLayer returns a single tensor, cache is mutated in-place
-            x = layer(x, mask=mask, cache=None)
+            layer_mask = full_mask if self.layer_types[i] == "full_attention" else sliding_mask
+            x = layer(x, mask=layer_mask, cache=None)
 
         if self.assignment.has_head:
             x = self.norm(x)
             if self.lm_head is not None:
-                x = self.lm_head(x)
+                # Tied embeddings: embed_tokens acts as lm_head
+                x = self.lm_head.as_linear(x)
 
         return x

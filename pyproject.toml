@@ -1,8 +1,16 @@
 [project]
 name = "emma"
-version = "0.1.0"
-description = "Distributed Llama 3.3 70B inference across Apple Silicon nodes"
+version = "0.2.0"
+description = "Distributed LLM inference across Apple Silicon nodes via pipeline parallelism"
 requires-python = ">=3.12"
+license = "MIT"
+readme = "README.md"
+keywords = ["mlx", "apple-silicon", "distributed-inference", "pipeline-parallelism", "llm"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: MacOS",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "mlx>=0.25.0",
     "mlx-vlm>=0.4.3",
@@ -13,6 +21,9 @@ dependencies = [
     "click>=8.1.0",
     "aiohttp>=3.11.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/jcbastwsk/emma"
 
 [project.scripts]
 emma = "emma.cli:main"
