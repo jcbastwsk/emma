@@ -1,14 +1,5 @@
 """
 Head node — drives the pipeline and serves the OpenAI-compatible API.
-
-The head node:
-1. Tokenizes input
-2. Embeds tokens (first shard)
-3. Sends through pipeline
-4. Receives logits from last node
-5. Samples next token
-6. Repeats until done
-7. Serves OpenAI-compatible HTTP API
 """
 
 import asyncio
@@ -17,11 +8,9 @@ import time
 import uuid
 
 import mlx.core as mx
-from transformers import AutoTokenizer
-from http.server import HTTPServer, BaseHTTPRequestHandler
 
 from emma.shard import MODEL_ID, ShardAssignment
-from emma.node import send_msg, recv_msg, tensor_to_bytes, bytes_to_tensor, cache_to_bytes, bytes_to_cache
+from emma.node import send_msg, recv_msg, tensor_to_bytes, bytes_to_tensor
 
 
 class PipelineDriver:
@@ -34,10 +23,8 @@ class PipelineDriver:
         self.next_host = next_host
         self.next_port = next_port
         self.return_port = return_port
-        self.tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+        self.tokenizer = shard.tokenizer
         self._logits_queue: asyncio.Queue = asyncio.Queue()
-        self._return_server = None
-        self._loop = None  # set when running
 
     async def start_return_listener(self):
         """Listen for logits returning from the last node."""
@@ -46,57 +33,46 @@ class PipelineDriver:
             await self._logits_queue.put(msg)
             writer.close()
 
-        self._return_server = await asyncio.start_server(
-            handle, "0.0.0.0", self.return_port
-        )
-        asyncio.ensure_future(self._return_server.serve_forever())
+        server = await asyncio.start_server(handle, "0.0.0.0", self.return_port)
+        asyncio.ensure_future(server.serve_forever())
 
-    def _make_causal_mask(self, seq_len: int, offset: int = 0) -> mx.array:
-        """Create causal attention mask."""
-        total = offset + seq_len
-        mask = mx.full((seq_len, total), -1e9)
-        for i in range(seq_len):
-            mask[i, :offset + i + 1] = 0
-        return mask[None, None, :, :]  # [1, 1, seq, total]
+    def _make_causal_mask(self, seq_len: int) -> mx.array:
+        return mx.where(
+            mx.triu(mx.ones((seq_len, seq_len)), k=1).astype(mx.bool_),
+            mx.array(-1e9),
+            mx.array(0.0),
+        )[None, None, :, :]
 
-    async def generate_token(self, input_ids: mx.array, cache: list | None,
-                              temperature: float = 0.7) -> tuple[int, list]:
-        """Run one token through the full pipeline."""
-        import sys
+    async def generate_token(self, input_ids: mx.array, temperature: float = 0.7) -> int:
+        """Run one forward pass through the full pipeline. Returns token id."""
         seq_len = input_ids.shape[1]
-        offset = 0 if cache is None else (cache[0][0].shape[2] if cache and cache[0] else 0)
-        mask = self._make_causal_mask(seq_len, offset)
+        mask = self._make_causal_mask(seq_len)
 
-        print(f"[emma] generate_token: seq_len={seq_len}, offset={offset}", flush=True)
+        print(f"[emma] generate_token: seq_len={seq_len}", flush=True)
 
-        # Run through our shard (embed + first layers)
-        local_cache = cache[:self.assignment.n_layers] if cache else None
-        output, new_local_cache = self.shard(input_ids, mask=mask, cache=local_cache)
+        # Forward through our shard (embed + first layers)
+        output = self.shard.forward(input_ids, mask=mask)
         mx.eval(output)
         print(f"[emma] Local forward done: {output.shape}", flush=True)
 
-        # Send to next node in pipeline
+        # Send to next node
         msg = {
             "hidden": tensor_to_bytes(output),
-            "cache": cache_to_bytes(cache[self.assignment.n_layers:] if cache else []),
-            "mask": tensor_to_bytes(mask),
             "seq_len": seq_len,
             "request_id": str(uuid.uuid4()),
         }
 
-        print(f"[emma] Connecting to {self.next_host}:{self.next_port}...", flush=True)
+        print(f"[emma] Sending to {self.next_host}:{self.next_port}...", flush=True)
         reader, writer = await asyncio.open_connection(self.next_host, self.next_port)
-        print(f"[emma] Connected. Sending {len(msg['hidden']['data'])} bytes...", flush=True)
         await send_msg(writer, msg)
         writer.close()
         await writer.wait_closed()
-        print(f"[emma] Sent. Waiting for logits on :{self.return_port}...", flush=True)
+        print(f"[emma] Waiting for logits...", flush=True)
 
         # Wait for logits from last node
         result = await self._logits_queue.get()
-        print(f"[emma] Got logits back!", flush=True)
         logits = bytes_to_tensor(result["hidden"])
-        remote_cache = bytes_to_cache(result.get("cache", []))
+        print(f"[emma] Got logits: {logits.shape}", flush=True)
 
         # Sample
         if temperature > 0:
@@ -106,34 +82,20 @@ class PipelineDriver:
         else:
             next_token = mx.argmax(logits[:, -1, :], axis=-1)
 
-        token_id = next_token.item()
-        full_cache = new_local_cache + remote_cache
+        return next_token.item()
 
-        return token_id, full_cache
-
-    async def generate(self, prompt: str, max_tokens: int = 256,
-                       temperature: float = 0.7):
-        """Generate a full response, yielding tokens as they're produced."""
-        messages = [{"role": "user", "content": prompt}]
-        text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        tokens = self.tokenizer.encode(text)
+    async def generate(self, prompt: str, max_tokens: int = 256, temperature: float = 0.7):
+        """Generate tokens, yielding each one."""
+        tokens = self.tokenizer.encode(prompt)
         input_ids = mx.array([tokens])
 
-        cache = None
         generated = []
         t0 = time.perf_counter()
 
         for i in range(max_tokens):
-            if i == 0:
-                # Prefill: send all tokens
-                token_id, cache = await self.generate_token(input_ids, None, temperature)
-            else:
-                # Decode: send only new token
-                token_id, cache = await self.generate_token(
-                    mx.array([[token_id]]), cache, temperature
-                )
+            token_id = await self.generate_token(input_ids, temperature)
 
-            if token_id == self.tokenizer.eos_token_id:
+            if token_id in (self.tokenizer.eos_token_id, 1, 106, 50):
                 break
 
             generated.append(token_id)
@@ -143,18 +105,21 @@ class PipelineDriver:
 
             yield text, tok_s
 
+            # Append for next iteration (full recompute, no KV cache yet)
+            input_ids = mx.concatenate([input_ids, mx.array([[token_id]])], axis=1)
+
         total = time.perf_counter() - t0
-        print(f"[emma] Generated {len(generated)} tokens in {total:.1f}s ({len(generated)/total:.1f} tok/s)")
+        print(f"[emma] Generated {len(generated)} tokens in {total:.1f}s ({len(generated)/total:.1f} tok/s)", flush=True)
 
 
 async def run_api(driver: PipelineDriver, port: int = 8080):
-    """Run the OpenAI-compatible HTTP API using aiohttp (same event loop)."""
+    """Run the OpenAI-compatible HTTP API."""
     from aiohttp import web
 
     async def handle_models(request):
         return web.json_response({
             "object": "list",
-            "data": [{"id": "llama-3.3-70b", "object": "model", "owned_by": "emma"}],
+            "data": [{"id": "gemma-4-31b", "object": "model", "owned_by": "emma"}],
         })
 
     async def handle_health(request):
@@ -191,7 +156,7 @@ async def run_api(driver: PipelineDriver, port: int = 8080):
                 return web.json_response({
                     "id": f"emma-{uuid.uuid4().hex[:8]}",
                     "object": "chat.completion",
-                    "model": body.get("model", "llama-3.3-70b"),
+                    "model": "gemma-4-31b",
                     "choices": [{
                         "index": 0,
                         "message": {"role": "assistant", "content": "".join(tokens)},

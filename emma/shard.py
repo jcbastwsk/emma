@@ -1,18 +1,8 @@
 """
 Layer-based model sharding for heterogeneous Apple Silicon nodes.
 
-Llama 3.3 70B has 80 transformer layers. We split them across nodes
-proportional to available memory:
-
-    node-0: 24GB → 24 layers (30%)
-    node-1: 16GB → 16 layers (20%)
-    node-2: 16GB → 16 layers (20%)
-    node-3:  8GB →  8 layers (10%)
-    node-4:  8GB →  8 layers (10%)
-    node-5:  8GB →  8 layers (10%)
-
-Each node loads only its assigned layers + weights into MLX.
-Activations pass between nodes over TCP using msgpack.
+Gemma 4 31B has 60 transformer layers. Split proportional to memory.
+At 4-bit (~17GB total), the model is light — shards are small per node.
 """
 
 from dataclasses import dataclass, field
@@ -76,6 +66,6 @@ DEFAULT_NODES = [
     NodeSpec("node-5", "192.168.254.81", 8),
 ]
 
-# Llama 3.3 70B 4-bit
-MODEL_ID = "mlx-community/Llama-3.3-70B-Instruct-4bit"
-TOTAL_LAYERS = 80
+# Gemma 4 31B 4-bit
+MODEL_ID = "mlx-community/gemma-4-31b-it-4bit"
+TOTAL_LAYERS = 60
